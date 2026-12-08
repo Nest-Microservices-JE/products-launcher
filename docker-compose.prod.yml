@@ -10,7 +10,7 @@ services:
     build:
       context: ./client-gateway
       dockerfile: dockerfile.prod
-    image: client-gateway-prod
+    image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/client-gateway:latest
     ports:
       - ${CLIENT_GATEWAY_PORT}:${CLIENT_GATEWAY_PORT}
     # volumes:
@@ -25,7 +25,7 @@ services:
     build:
       context: ./products-ms
       dockerfile: dockerfile.prod
-    image: products-ms-prod
+    image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/products-ms:latest
     environment:
       - PORT=3001
       - NATS_SERVERS=nats://nats-server:4222
@@ -53,7 +53,7 @@ services:
     build:
       context: ./orders-ms
       dockerfile: dockerfile.prod
-    image: orders-ms-prod
+    image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/orders-ms:latest
     environment:
       - PORT=3002
       - NATS_SERVERS=nats://nats-server:4222
@@ -66,7 +66,7 @@ services:
     build:
       context: ./payments-ms
       dockerfile: dockerfile.prod
-    image: payments-ms-prod
+    image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/payments-ms:latest
     ports:
       - ${PAYMENT_MS_PORT}:${PAYMENT_MS_PORT}
     environment:
@@ -84,7 +84,7 @@ services:
     build:
       context: ./auth-ms
       dockerfile: dockerfile.prod
-    image: auth-ms-prod
+    image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/auth-ms:latest
     environment:
       - PORT=3004
       - NATS_SERVERS=nats://nats-server:4222
