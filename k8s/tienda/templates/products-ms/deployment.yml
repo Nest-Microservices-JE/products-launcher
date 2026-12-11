@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  creationTimestamp: null
+  labels:
+    app: products-ms
+  name: products-ms
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: products-ms
+  strategy: {}
+  template:
+    metadata:
+      creationTimestamp: null
+      labels:
+        app: products-ms
+    spec:
+      imagePullSecrets:
+        - name: ecr-secret
+      containers:
+      - image: 035262716179.dkr.ecr.us-east-2.amazonaws.com/image-registry/products-ms:latest
+        name: products-ms
+        env:
+        - name: PORT
+          value: "3000"
+        - name: NATS_SERVERS
+          value: "nats://nats"
+        - name: DATABASE_URL
+          value: "file:/usr/src/app/data/dev.db"
+        resources: {}
+status: {}
