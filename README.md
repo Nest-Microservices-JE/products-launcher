@@ -1,202 +1,347 @@
-# Plataforma de Microservicios para Comercio Electronico (Products Launcher)
+# Plataforma de Microservicios para Comercio Electrónico (`03-products-launcher`)
 
-## 1. Descripcion del Proyecto
+## 1. Descripción del Proyecto
 
-Este repositorio (`03-products-launcher`) funciona como el orquestador principal y lanzador central de una arquitectura de microservicios para un sistema de comercio electronico construido con NestJS.
+Este repositorio (`03-products-launcher`) actúa como el orquestador central de una arquitectura de microservicios para un sistema de comercio electrónico construido con **NestJS** (v12) y **Node.js** (v22).
 
-El proyecto consolida multiples microservicios desacoplados a traves de **Git Submodules**, facilitando tanto el desarrollo independiente de cada componente como la orquestacion conjunta del ecosistema mediante **Docker Compose** y manifiestos de **Kubernetes (Helm)**.
+El proyecto consolida múltiples microservicios desacoplados mediante **Git Submodules**, permitiendo:
+- Desarrollo local unificado mediante **Docker Compose** (`docker-compose.yml` y `docker-compose.prod.yml`).
+- Construcción y publicación automatizada de imágenes Docker hacia **Amazon ECR** mediante **AWS CodeBuild** (`buildspec.yml` en cada microservicio).
+- Despliegue en clústeres de **Kubernetes (Amazon EKS)** mediante un chart de **Helm** (`k8s/tienda`), exponiendo los puntos de entrada a través de un **Application Load Balancer (ALB)** administrado por **AWS Load Balancer Controller**.
 
-La comunicacion interservicios es orientada a eventos y asincrona mediante un broker de mensajeria **NATS**, mientras que las aplicaciones cliente o frontend consumen los servicios a traves de un **API Gateway** centralizado que expone endpoints REST.
+La comunicación interna entre microservicios es síncrona (Request-Response) y orientada a eventos (Event-Driven) a través de un broker **NATS**, mientras que el tráfico externo entra por el **ALB Ingress** hacia el **API Gateway** (`client-gateway`) y el servicio de webhooks de pagos (`payments-ms`).
 
 ---
 
 ## 2. Arquitectura y Componentes
 
-El ecosistema esta integrado por los siguientes servicios y componentes:
+```mermaid
+flowchart LR
+    Client["Cliente / Frontend"] --> ALB["AWS Application Load Balancer (Ingress: tienda-ingress)"]
+    Stripe["Stripe Webhooks"] --> ALB
 
-- **NATS Server (`nats-server`)**:
-  Servidor de mensajeria de alto rendimiento. Conecta todos los microservicios actuando como canal de transporte para comunicacion Request-Response y Event-Driven. Expone internamente el puerto 4222 y en desarrollo el puerto 8222 para inspeccion y monitoreo.
+    ALB -->|"/* -> :3000"| GW["client-gateway (NodePort :3000)"]
+    ALB -->|"/payments/* -> :3000"| PAY["payments-webhook -> payments-ms (NodePort :3000)"]
+
+    GW <-->|"NATS :4222"| NATS["NATS Server (ClusterIP :4222)"]
+    PAY <-->|"NATS :4222"| NATS
+    AUTH["auth-ms"] <-->|"NATS :4222"| NATS
+    PROD["products-ms"] <-->|"NATS :4222"| NATS
+    ORD["orders-ms"] <-->|"NATS :4222"| NATS
+
+    AUTH --> Mongo[("MongoDB")]
+    PROD --> SQLite[("SQLite")]
+    ORD --> Postgres[("PostgreSQL")]
+```
+
+### Microservicios y Servicios de Infraestructura
+
+- **NATS Server (`nats`)**:
+  Broker de mensajería de alto rendimiento que conecta todos los microservicios.
+  - En Docker Compose: imagen `nats:latest`, puertos `4222` (mensajería) y `8222` (monitoreo en desarrollo).
+  - En Kubernetes: Deployment `nats` con Service `ClusterIP` en el puerto `4222` (`nats://nats`).
 
 - **Client Gateway (`client-gateway`)**:
-  API Gateway REST que sirve como punto unico de entrada para las aplicaciones cliente. Sus responsabilidades incluyen:
-  - Enrutamiento de peticiones hacia los microservicios adecuados a traves del broker NATS.
-  - Validacion de datos de entrada mediante DTOs (Data Transfer Objects).
-  - Manejo de autenticacion y guardias de seguridad (JWT) para rutas protegidas.
-  - Transformacion y gestion de respuestas y excepciones RPC.
+  API Gateway REST y punto único de entrada para las operaciones de negocio.
+  - Prefijo global `/api` (excepto `GET /`, utilizado para health check).
+  - Validación global de DTOs (`ValidationPipe` con `whitelist` y `forbidNonWhitelisted`) y manejo centralizado de excepciones RPC (`RpcCustomExceptionFilter`).
+  - Rutas principales:
+    - `GET /`: Health check (`HealthCheckController`).
+    - `/api/auth`: `POST /register`, `POST /login`, `GET /verify` (protegido con `AuthGuard`).
+    - `/api/products`: `POST /`, `GET /`, `GET /:id`, `PATCH /:id`, `DELETE /:id`.
+    - `/api/orders`: `POST /`, `GET /`, `GET /id/:id`, `GET /:status`, `PATCH /:id`.
+  - Puerto en desarrollo: `3000` (configurable vía `CLIENT_GATEWAY_PORT`). En Kubernetes: puerto `3000` con Service `NodePort`.
 
-- **Microservicio de Autenticacion (`auth-ms`)**:
-  Gestiona la identidad de usuarios, registro, inicio de sesion y generacion/verificacion de tokens JWT.
-  - Persistencia: Base de datos MongoDB mediante Prisma ORM.
-  - Transporte: NATS.
+- **Microservicio de Autenticación (`auth-ms`)**:
+  Microservicio puro sobre NATS encargado del registro, inicio de sesión y verificación de tokens JWT.
+  - Persistencia: **MongoDB** mediante **Prisma ORM** (modelo `User`).
+  - Puerto interno: `3004` en Docker Compose / `3000` en Kubernetes.
 
 - **Microservicio de Productos (`products-ms`)**:
-  Administra el catalogo de productos (creacion, consulta, actualizacion, eliminacion y disponibilidad de inventario).
-  - Persistencia: Base de datos SQLite (`dev.db`) mediante Prisma ORM.
-  - Transporte: NATS.
+  Microservicio puro sobre NATS que administra el catálogo y disponibilidad de productos.
+  - Persistencia: **SQLite** mediante **Prisma ORM** (modelo `Product`).
+  - En producción (`dockerfile.prod`): ejecuta `npx prisma migrate deploy` antes de iniciar y utiliza la ruta `/usr/src/app/data/dev.db`.
+  - Puerto interno: `3001` en Docker Compose / `3000` en Kubernetes.
 
-- **Microservicio de Ordenes (`orders-ms`)**:
-  Gestiona el ciclo de vida de los pedidos (estados: PENDING, PAID, DELIVERED, CANCELLED).
-  - Valida productos y existencias comunicandose con `products-ms`.
-  - Solicita sesiones de cobro a `payments-ms`.
-  - Escucha el evento `payment.succeeded` para actualizar el estado del pedido a PAID y almacenar el comprobante.
-  - Persistencia: Base de datos PostgreSQL mediante Prisma ORM (ejecuta migraciones automaticamente al iniciar).
-  - Transporte: NATS.
+- **Microservicio de Órdenes (`orders-ms`)**:
+  Microservicio puro sobre NATS que gestiona el ciclo de vida de los pedidos (`PENDING`, `PAID`, `DELIVERED`, `CANCELLED`).
+  - Valida productos y precios consultando a `products-ms`.
+  - Solicita sesiones de pago a `payments-ms` mediante el patrón `create.payment.session`.
+  - Escucha el evento `payment.succeeded` emitido por `payments-ms` para marcar la orden como pagada y registrar el recibo (`OrderReceipt`).
+  - Persistencia: **PostgreSQL** mediante **Prisma ORM** (modelos `Order`, `OrderItem`, `OrderReceipt`). Ejecuta `npx prisma migrate deploy` automáticamente al iniciar.
+  - Puerto interno: `3002` en Docker Compose / `3000` en Kubernetes.
 
 - **Microservicio de Pagos (`payments-ms`)**:
-  Procesa operaciones con la pasarela de pagos Stripe.
-  - Genera sesiones de Stripe Checkout para pedidos entrantes.
-  - Expone un endpoint HTTP para recibir webhooks de eventos de Stripe (`/payments/webhook`).
-  - Emite eventos hacia NATS cuando un cobro ha sido exitoso para que otros servicios actuen en consecuencia.
-  - Transporte: HTTP (Webhooks y redirecciones) y NATS (comunicacion interna).
+  Aplicación híbrida (**HTTP + NATS**, con `rawBody: true` habilitado para verificación de firma de Stripe).
+  - Endpoints HTTP expuestos (en Kubernetes a través del Service `payments-webhook` en el puerto `3000`):
+    - `GET /`: Health check (`HealthCheckController`).
+    - `POST /payments/webhook`: Recepción de webhooks de Stripe.
+    - `GET /payments/success` y `GET /payments/cancel`: Rutas de retorno tras el checkout.
+  - Emite el evento `payment.succeeded` hacia NATS al confirmarse un pago.
+  - Puerto: `${PAYMENT_MS_PORT}` (`3003` por defecto) en Docker Compose / `3000` en Kubernetes.
 
-- **Base de Datos de Ordenes (`orders-db`)**:
-  Contenedor de PostgreSQL 16.2 provisto para el entorno de desarrollo local, mapeado al puerto 5433 en el host.
-
-- **Despliegue en Kubernetes (`k8s/tienda`)**:
-  Chart de Helm estructurado para empaquetar y desplegar los microservicios dentro de un cluster de Kubernetes.
+- **Base de Datos de Órdenes Local (`orders-db`)**:
+  Contenedor `postgres:16.2` incluido en `docker-compose.yml` para desarrollo local, mapeado al puerto `5433` del host (`ordersdb`).
 
 ---
 
 ## 3. Flujo de Trabajo
 
-1. El usuario interactua con el API REST a traves de `client-gateway`.
-2. Para operaciones autenticadas, el gateway valida el token JWT contra `auth-ms`.
-3. Al crear una orden, el gateway emite un mensaje a `orders-ms`.
-4. `orders-ms` consulta a `products-ms` para validar existencias y precios, crea el registro en PostgreSQL y solicita a `payments-ms` una sesion de Stripe.
-5. El usuario realiza el pago a traves de Stripe Checkout.
-6. Stripe notifica a `payments-ms` a traves del webhook HTTP.
-7. `payments-ms` emite el evento `payment.succeeded` en NATS.
-8. `orders-ms` intercepta el evento, marca la orden como pagada y asocia el recibo correspondiente.
+1. El cliente realiza peticiones HTTP al **ALB** (en AWS) o directamente a `client-gateway` (en local) bajo `/api/...`.
+2. Para rutas protegidas, `client-gateway` valida el JWT enviando el token a `auth-ms` vía NATS.
+3. Al crear una orden (`POST /api/orders`), `client-gateway` envía el mensaje a `orders-ms`.
+4. `orders-ms` valida los productos con `products-ms`, persiste la orden en PostgreSQL y solicita a `payments-ms` una sesión de Stripe Checkout.
+5. El usuario completa el pago en Stripe Checkout.
+6. Stripe envía el evento webhook a `/payments/webhook` (enrutado en AWS por el ALB hacia el Service `payments-webhook`).
+7. `payments-ms` verifica la firma del webhook y publica el evento `payment.succeeded` en NATS.
+8. `orders-ms` procesa `payment.succeeded`, actualiza la orden a `PAID` y guarda el `OrderReceipt`.
 
 ---
 
 ## 4. Requisitos Previos
 
-Antes de ejecutar el proyecto, asegurese de tener instalado:
+### Para Desarrollo Local
+- **Git** (v2.20 o superior para manejo de submódulos).
+- **Docker** y **Docker Compose** (v2).
+- **Node.js** (v22 recomendado, v20+ mínimo) si se ejecutan comandos de NestJS o Prisma localmente.
+- Cuenta de **Stripe** (clave secreta y signing secret del webhook).
+- Instancia de **MongoDB** (por ejemplo, MongoDB Atlas) para `auth-ms`.
 
-- Git (version 2.20 o superior para soporte completo de submodulos)
-- Docker Desktop o Docker Engine con Docker Compose (v2)
-- Node.js (version 20 o superior, requerido si desea ejecutar comandos de Prisma o NestJS localmente)
-- Una cuenta en Stripe con claves de prueba (API Secret y Webhook Secret)
-- Una cadena de conexion a MongoDB (por ejemplo, mediante una instancia en MongoDB Atlas)
+### Para Despliegue en Kubernetes y AWS
+- **AWS CLI** configurado con permisos sobre ECR, EKS, IAM y CodeBuild.
+- **kubectl** configurado contra el clúster EKS.
+- **Helm** (v3) para instalar/actualizar el chart en `k8s/tienda`.
+- **AWS Load Balancer Controller** instalado en el clúster para procesar el `Ingress` de tipo `alb`.
+- Bases de datos gestionadas/externas para producción: **MongoDB** (`auth-ms`) y **PostgreSQL** (`orders-ms`, por ejemplo Neon o Amazon RDS).
 
 ---
 
-## 5. Pasos para Levantar el Proyecto
+## 5. Ejecución en Entorno Local (Docker Compose)
 
-### Paso 1: Clonar el Repositorio con Submodulos
+### Paso 1: Clonar el repositorio con submódulos
 
-Dado que los microservicios residen en repositorios individuales vinculados como submodulos, es indispensable clonar tanto el repositorio raiz como el contenido de los submodulos.
-
-Opcion 1: Clonar y descargar submodulos en un solo comando:
 ```bash
 git clone --recurse-submodules <URL_DEL_REPOSITORIO>
 cd 03-products-launcher
 ```
 
-Opcion 2: Si ya clono el repositorio de forma simple:
+Si ya clonó el repositorio sin submódulos:
 ```bash
 git submodule update --init --recursive
 ```
 
-### Paso 2: Configurar las Variables de Entorno
+### Paso 2: Configurar variables de entorno
 
-Genere el archivo de entorno `.env` en la raiz del proyecto copiando la plantilla `.env.template`:
+Copie la plantilla `.env.template` a `.env` en la raíz del proyecto:
 
-En sistemas Unix / Linux / macOS:
 ```bash
+# Linux / macOS
 cp .env.template .env
 ```
 
-En Windows (PowerShell):
 ```powershell
+# Windows (PowerShell)
 Copy-Item .env.template .env
 ```
 
-Edite el archivo `.env` configurando los valores correspondientes:
+Complete las variables en `.env`:
 
-| Variable | Descripcion | Valor sugerido / Ejemplo |
+| Variable | Descripción | Ejemplo / Valor por defecto |
 |---|---|---|
-| `CLIENT_GATEWAY_PORT` | Puerto de escucha publico del API Gateway | `3000` |
-| `PAYMENT_MS_PORT` | Puerto de escucha publico del servicio de pagos (para webhooks de Stripe) | `3003` |
-| `STRIPE_SECRET` | Clave secreta de la API de Stripe | `sk_test_...` |
-| `STRIPE_CANCEL_URL` | URL de redireccion si el pago en Stripe es cancelado | `http://localhost:3003/payments/cancel` |
-| `STRIPE_SUCCESS_URL` | URL de redireccion cuando el pago en Stripe es exitoso | `http://localhost:3003/payments/success` |
-| `STRIPE_ENDPOINT_SECRET` | Clave secreta para validar la firma de los webhooks de Stripe | `whsec_...` |
-| `AUTH_DATABASE_URL` | Cadena de conexion a MongoDB para el microservicio `auth-ms` | `mongodb+srv://<usuario>:<password>@<cluster>.mongodb.net/<dbname>` |
-| `JWT_SECRET` | Clave secreta utilizada para firmar y validar tokens JWT | `UnaClaveSecretaRobusta` |
-| `ORDERS_DATABASE_URL` | Cadena de conexion PostgreSQL externa (utilizada en produccion o base remota) | `postgresql://<user>:<pass>@<host>:<port>/<db>` |
+| `CLIENT_GATEWAY_PORT` | Puerto público de `client-gateway` | `3000` |
+| `PAYMENT_MS_PORT` | Puerto público de `payments-ms` | `3003` |
+| `STRIPE_SECRET` | Clave secreta de API de Stripe | `sk_test_...` |
+| `STRIPE_CANCEL_URL` | URL de redirección al cancelar pago | `http://localhost:3003/payments/cancel` |
+| `STRIPE_SUCCESS_URL` | URL de redirección tras pago exitoso | `http://localhost:3003/payments/success` |
+| `STRIPE_ENDPOINT_SECRET` | Signing secret del webhook de Stripe | `whsec_...` |
+| `AUTH_DATABASE_URL` | Cadena de conexión MongoDB para `auth-ms` | `mongodb+srv://<user>:<pass>@<cluster>.mongodb.net/<db>` |
+| `JWT_SECRET` | Secreto para firma y verificación de JWT | `UnaClaveSecretaRobusta` |
+| `ORDERS_DATABASE_URL` | Cadena PostgreSQL para `orders-ms` (usada en `docker-compose.prod.yml`) | `postgresql://<user>:<pass>@<host>:<port>/<db>` |
 
-Nota: En el entorno de desarrollo local con `docker-compose.yml`, el microservicio de ordenes se conecta automaticamente al contenedor PostgreSQL local (`orders-db`), por lo que no es estrictamente necesario configurar `ORDERS_DATABASE_URL` para desarrollo local a menos que desee utilizar una base de datos externa como Neon o RDS.
+> **Nota:** La plantilla `.env.template` incluye `DATABASE_URL=` como referencia de MongoDB, pero `docker-compose.yml` y `docker-compose.prod.yml` leen específicamente `AUTH_DATABASE_URL` para `auth-ms`. Asegúrese de definir `AUTH_DATABASE_URL` en su `.env`. En modo desarrollo (`docker-compose.yml`), `orders-ms` se conecta automáticamente al contenedor local `orders-db`.
 
-### Paso 3: Iniciar los Servicios en Modo Desarrollo
-
-Para compilar las imagenes y levantar todos los microservicios en entorno de desarrollo con recarga en caliente (hot reload):
+### Paso 3: Levantar los servicios en modo desarrollo
 
 ```bash
 docker compose up --build
-```
-
-Si prefiere ejecutar los contenedores en segundo plano:
-```bash
+# O en segundo plano:
 docker compose up -d --build
 ```
 
-Durante el arranque:
-- Se inicializara el broker NATS en los puertos 4222 y 8222.
-- Se levantara el contenedor de base de datos PostgreSQL (`orders_database`) en el puerto 5433.
-- Se compilaran y ejecutaran en modo watch los contenedores de `client-gateway`, `products-ms`, `orders-ms`, `payments-ms` y `auth-ms`.
-- En `orders-ms`, se ejecutaran automaticamente las migraciones pendientes de Prisma (`npx prisma migrate deploy`).
+Servicios disponibles en local:
+- **Client Gateway (API REST)**: `http://localhost:3000` (Health check en `GET /`, endpoints bajo `/api/...`)
+- **Payments Webhook**: `http://localhost:3003` (`POST /payments/webhook`)
+- **NATS Monitoring**: `http://localhost:8222`
+- **PostgreSQL Orders (`orders-db`)**: `localhost:5433` (usuario `postgres`, contraseña `123456`, base `ordersdb`)
 
-### Paso 4: Comprobacion de los Servicios
+### Paso 4: Ejecutar modo producción local (opcional)
 
-Una vez inicializados los contenedores, puede verificar el funcionamiento accediendo a:
-
-- **Client Gateway (API REST)**: `http://localhost:3000`
-- **Dashboard y Monitoreo de NATS**: `http://localhost:8222`
-- **Endpoints de Pagos y Webhooks**: `http://localhost:3003`
-- **Base de Datos PostgreSQL (Orders)**: `localhost:5433` (Credenciales por defecto: usuario `postgres`, clave `123456`, base `ordersdb`)
-
-### Paso 5: Iniciar los Servicios en Modo Produccion (Opcional)
-
-Si desea ejecutar el sistema utilizando las imagenes optimizadas multi-stage (`dockerfile.prod`):
+`docker-compose.prod.yml` utiliza los `dockerfile.prod` multi-stage y etiqueta las imágenes apuntando al registro de Amazon ECR:
 
 ```bash
 docker compose -f docker-compose.prod.yml up --build
 ```
 
-Para detener y retirar todos los contenedores:
+Para detener y limpiar contenedores (y volúmenes):
 ```bash
 docker compose down
-```
-
-Si desea eliminar tambien los volumenes asociados:
-```bash
+# Con eliminación de volúmenes:
 docker compose down -v
 ```
 
 ---
 
-## 6. Administracion de Git Submodules
+## 6. Construcción de Imágenes y CI/CD en AWS (CodeBuild + ECR)
 
-Dado que cada microservicio corresponde a un repositorio independiente, tenga en cuenta las siguientes pautas:
+Cada uno de los cinco microservicios (`auth-ms`, `client-gateway`, `orders-ms`, `payments-ms`, `products-ms`) incluye:
+- `dockerfile.prod`: Imagen multi-stage basada en `node:22-alpine` (`deps` -> `build` -> `prod`), ejecutándose como usuario no root (`USER node`) con `NODE_ENV=production`.
+- `buildspec.yml`: Definición de pipeline para **AWS CodeBuild** (`version: 0.2`) configurado en la región `us-east-2` con el registro ECR `035262716179.dkr.ecr.us-east-2.amazonaws.com`.
 
-### Actualizar las referencias de los submodulos
-Para sincronizar las carpetas locales con los ultimos commits de las ramas remotas de cada microservicio:
+Flujo ejecutado por cada `buildspec.yml`:
+1. **`pre_build`**: Autenticación en Amazon ECR (`aws ecr get-login-password --region us-east-2 | docker login ...`).
+2. **`build`**: Construcción de la imagen de producción con `docker build -f dockerfile.prod -t $ECR/image-registry/<servicio>:latest .`.
+3. **`post_build`**: Verifica que la compilación haya sido exitosa (`$CODEBUILD_BUILD_SUCCEEDING = "1"`) y publica la imagen en `$ECR/image-registry/<servicio>:latest`.
+
+Repositorios de imágenes en ECR referenciados por los manifiestos y `docker-compose.prod.yml`:
+- `image-registry/client-gateway:latest`
+- `image-registry/auth-ms:latest`
+- `image-registry/products-ms:latest`
+- `image-registry/orders-ms:latest`
+- `image-registry/payments-ms:latest`
+
+---
+
+## 7. Despliegue en Kubernetes y AWS (EKS + Helm + ALB)
+
+El directorio `k8s/tienda/` contiene el **Helm Chart** (`tienda-aws`, versión `0.1.0`) preparado para desplegar el ecosistema en AWS EKS.
+
+### Estructura de `k8s/tienda/`
+
+```text
+k8s/tienda/
+├── Chart.yaml                                  # Metadatos del chart (name: tienda-aws)
+├── values.yaml                                 # Archivo de valores de Helm
+├── iam_policy.json                             # Política IAM para AWS Load Balancer Controller
+└── templates/
+    ├── nats/
+    │   ├── deployment.yml                      # Deployment del broker NATS
+    │   └── service.yml                         # Service ClusterIP (:4222)
+    ├── client-gateway/
+    │   ├── deployment.yml                      # Deployment client-gateway (:3000)
+    │   └── service.yml                         # Service NodePort (:3000)
+    ├── payments-ms/
+    │   ├── deployment.yml                      # Deployment payments-ms (:3000)
+    │   └── service.yml                         # Service payments-webhook NodePort (:3000)
+    ├── auth-ms/
+    │   └── deployment.yml                      # Deployment auth-ms (solo NATS)
+    ├── orders-ms/
+    │   └── deployment.yml                      # Deployment orders-ms (solo NATS)
+    ├── products-ms/
+    │   └── deployment.yml                      # Deployment products-ms (solo NATS)
+    └── ingress/
+        └── ingress.yml                         # Ingress ALB (tienda-ingress)
+```
+
+### Configuración de Ingress y AWS Load Balancer Controller
+
+El archivo `k8s/tienda/templates/ingress/ingress.yml` define el recurso `tienda-ingress` (`ingressClassName: alb`) con las siguientes anotaciones y reglas:
+- `alb.ingress.kubernetes.io/scheme: internet-facing`
+- `alb.ingress.kubernetes.io/target-type: ip`
+- `alb.ingress.kubernetes.io/healthcheck-path: /`
+- `alb.ingress.kubernetes.io/success-codes: "200-404"`
+- **Reglas de tráfico HTTP**:
+  - `/payments` (`Prefix`) -> `payments-webhook:3000`
+  - `/` (`Prefix`) -> `client-gateway:3000`
+
+> **Importante:** En `k8s/tienda/iam_policy.json` se incluye la política IAM necesaria para el **AWS Load Balancer Controller** (permisos para gestionar ALB/NLB, Target Groups, Security Groups, certificados ACM, WAF/Shield y Service-Linked Role). Asocie esta política al rol IAM de la ServiceAccount del controlador en su clúster EKS antes de aplicar el Ingress.
+
+### Secretos Requeridos en el Clúster
+
+Todos los Deployments (excepto `nats`) descargan sus imágenes privadas desde Amazon ECR usando `imagePullSecrets: [{ name: ecr-secret }]` y obtienen sus credenciales sensibles desde Secrets de Kubernetes. Cree los siguientes Secrets en el namespace destino antes de desplegar:
+
+1. **Secreto de acceso a Amazon ECR (`ecr-secret`)**:
+   ```bash
+   kubectl create secret docker-registry ecr-secret \
+     --docker-server=03526xxxxxx.dkr.ecr.us-east-2.amazonaws.com \
+     --docker-username=AWS \
+     --docker-password=$(aws ecr get-login-password --region us-east-2)
+   ```
+
+2. **Secreto de `auth-ms` (`auth-ms-secret`)**:
+   ```bash
+   kubectl create secret generic auth-ms-secret \
+     --from-literal=DATABASE_URL="<MONGODB_CONNECTION_STRING>" \
+     --from-literal=JWT_SECRET="<JWT_SECRET>"
+   ```
+
+3. **Secreto de `orders-ms` (`orders-ms-secret`)**:
+   ```bash
+   kubectl create secret generic orders-ms-secret \
+     --from-literal=DATABASE_URL="<POSTGRESQL_CONNECTION_STRING>"
+   ```
+
+4. **Secreto de `payments-ms` (`payments-ms-secret`)**:
+   ```bash
+   kubectl create secret generic payments-ms-secret \
+     --from-literal=STRIPE_SECRET="<STRIPE_SECRET>" \
+     --from-literal=STRIPE_ENDPOINT_SECRET="<STRIPE_ENDPOINT_SECRET>"
+   ```
+
+> **Notas sobre configuración en Kubernetes:**
+> - Todos los microservicios escuchan internamente en el puerto `3000` (`PORT: "3000"`) y se conectan a `NATS_SERVERS: "nats://nats"`.
+> - En `k8s/tienda/templates/payments-ms/deployment.yml`, las variables `STRIPE_SUCCESS_URL` y `STRIPE_CANCEL_URL` apuntan actualmente a `http://localhost:3003/payments/success` y `http://localhost:3003/payments/cancel`; actualícelas con el DNS del ALB o su dominio público para redirecciones reales en producción.
+> - `products-ms` utiliza SQLite en `file:/usr/src/app/data/dev.db` dentro del contenedor; si requiere persistencia entre reinicios de Pods en EKS, agregue un `PersistentVolumeClaim` montado en `/usr/src/app/data` o migre a una base externa.
+
+### Instalación y Actualización con Helm
+
+Para validar las plantillas generadas antes de aplicar:
+```bash
+helm template tienda-aws ./k8s/tienda
+```
+
+Para instalar o actualizar el despliegue en el clúster:
+```bash
+helm upgrade --install tienda-aws ./k8s/tienda
+```
+
+Verificar el estado de los Pods, Services y la dirección pública asignada al ALB por el Ingress:
+```bash
+kubectl get pods
+kubectl get svc
+kubectl get ingress tienda-ingress
+```
+
+Para desinstalar el release:
+```bash
+helm uninstall tienda-aws
+```
+
+---
+
+## 8. Administración de Git Submodules
+
+Cada microservicio reside en un repositorio independiente vinculado como submódulo en `.gitmodules`:
+
+- `client-gateway` -> `https://github.com/Nest-Microservices-JE/client-gateway.git`
+- `products-ms` -> `https://github.com/Nest-Microservices-JE/products-microservice.git`
+- `orders-ms` -> `https://github.com/Nest-Microservices-JE/orders-microservice.git`
+- `payments-ms` -> `https://github.com/Nest-Microservices-JE/payments-microservice.git`
+- `auth-ms` -> `https://github.com/Nest-Microservices-JE/auth-microservice.git`
+
+### Actualizar los submódulos a sus últimos commits remotos
 ```bash
 git submodule update --remote
 ```
 
-### Flujo de confirmacion de cambios (Commits)
-Si realiza modificaciones en el codigo de cualquiera de los microservicios:
-1. Acceda al directorio del submodulo y confirme sus cambios primero:
+### Flujo de commits al modificar un microservicio
+1. Confirme y suba los cambios dentro del directorio del submódulo primero:
    ```bash
    cd <nombre-submodulo>
    git add .
-   git commit -m "Descripcion del cambio"
+   git commit -m "Descripción del cambio"
    git push
    ```
-2. Vuelva a la raiz del repositorio lanzador y confirme la actualizacion del puntero del submodulo:
+2. Regrese a la raíz (`03-products-launcher`) y actualice la referencia del submódulo:
    ```bash
    cd ..
    git add <nombre-submodulo>
@@ -204,23 +349,10 @@ Si realiza modificaciones en el codigo de cualquiera de los microservicios:
    git push
    ```
 
-Si realiza este proceso en orden inverso, el repositorio principal apuntara a referencias no existentes en el remoto y se generaran conflictos de sincronizacion.
-
-### Agregar un nuevo submodulo al proyecto
-Para incorporar un nuevo microservicio al lanzador:
+### Agregar un nuevo submódulo
 ```bash
 git submodule add <url_del_repositorio> <nombre_carpeta>
 git add .
-git commit -m "Agrega nuevo submodulo"
+git commit -m "Agrega nuevo submódulo"
 git push
 ```
-
----
-
-## 7. Despliegue en Kubernetes
-
-El proyecto incluye en el directorio `k8s/tienda/` la configuracion de Helm para el despliegue de las cargas de trabajo en Kubernetes:
-
-- `k8s/tienda/Chart.yaml`: Definicion y metadatos del chart.
-- `k8s/tienda/values.yaml`: Configuracion parametrizable de réplicas, imagenes, puertos y variables de entorno para cada microservicio.
-- `k8s/tienda/templates/`: Plantillas de Deployments, Services e Ingress.
